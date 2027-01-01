@@ -1,0 +1,1035 @@
+# .github/workflows/build-apk.yml
+name: build-apk
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: cross-compile reader
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+          cat > reader.c << 'EOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <sys/wait.h>
+
+          int main(int argc, char **argv) {
+              if (argc < 2) { fprintf(stderr, "usage: reader <pid>\n"); return 1; }
+              char path[64];
+              snprintf(path, sizeof(path), "/proc/%s/mem", argv[1]);
+              int fd = open(path, O_RDWR);
+              if (fd < 0) { perror("open"); return 2; }
+              char line[8192];
+              while (fgets(line, sizeof(line), stdin)) {
+                  char op = line[0];
+                  if (op == 'R') {
+                      unsigned long long addr; int len;
+                      if (sscanf(line, "R %llx %d", &addr, &len) != 2) continue;
+                      if (len <= 0 || len > 4096) { printf("ERR\n"); fflush(stdout); continue; }
+                      unsigned char buf[4096];
+                      ssize_t n = pread(fd, buf, len, addr);
+                      if (n <= 0) printf("ERR\n");
+                      else { for (ssize_t i = 0; i < n; i++) printf("%02x", buf[i]); printf("\n"); }
+                      fflush(stdout);
+                  } else if (op == 'W') {
+                      unsigned long long addr; int len; char hexbuf[8192];
+                      if (sscanf(line, "W %llx %d %8191s", &addr, &len, hexbuf) != 3) continue;
+                      if (len <= 0 || len > 4096) { printf("ERR\n"); fflush(stdout); continue; }
+                      unsigned char buf[4096];
+                      for (int i = 0; i < len; i++) {
+                          unsigned int b = 0;
+                          sscanf(hexbuf + i * 2, "%2x", &b);
+                          buf[i] = (unsigned char)b;
+                      }
+                      ssize_t n = pwrite(fd, buf, len, addr);
+                      printf(n == len ? "OK\n" : "ERR\n");
+                      fflush(stdout);
+                  } else if (op == 'I') {
+                      unsigned long x0, y0, x1, y1; int dur;
+                      if (sscanf(line, "I %lu %lu %lu %lu %d", &x0, &y0, &x1, &y1, &dur) != 5) continue;
+                      char sx0[16], sy0[16], sx1[16], sy1[16], sd[16];
+                      snprintf(sx0, sizeof(sx0), "%lu", x0);
+                      snprintf(sy0, sizeof(sy0), "%lu", y0);
+                      snprintf(sx1, sizeof(sx1), "%lu", x1);
+                      snprintf(sy1, sizeof(sy1), "%lu", y1);
+                      snprintf(sd,  sizeof(sd),  "%d", dur);
+                      pid_t p = fork();
+                      if (p == 0) {
+                          execlp("input", "input", "touchscreen", "swipe",
+                                 sx0, sy0, sx1, sy1, sd, (char*)NULL);
+                          _exit(1);
+                      }
+                      waitpid(p, NULL, 0);
+                      printf("OK\n"); fflush(stdout);
+                  }
+              }
+              return 0;
+          }
+          EOF
+          aarch64-linux-gnu-gcc -O2 -static -o reader reader.c
+
+      - name: generate project
+        run: |
+          mkdir -p app/src/main/java/com/rizz/ffmod app/src/main/assets
+          cp reader app/src/main/assets/reader
+
+          cat > settings.gradle.kts << 'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven("https://maven.rikka.app/releases")
+              }
+          }
+          rootProject.name = "ffmod"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts << 'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.10" apply false
+          }
+          EOF
+
+          cat > gradle.properties << 'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat > app/build.gradle.kts << 'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.rizz.ffmod"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.rizz.ffmod"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Rizz FF"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".FloatingService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="floating mod menu" />
+                  </service>
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:multiprocess="false"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/rizz/ffmod/Config.kt << 'EOF'
+          package com.rizz.ffmod
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+
+          object Config {
+              private const val NAME = "config.json"
+
+              fun file(ctx: Context) = File(ctx.filesDir, NAME)
+
+              fun default(): JSONObject {
+                  val root = JSONObject()
+                  val aim = JSONObject()
+                      .put("enabled", false)
+                      .put("fov_px", 140)
+                      .put("smoothing", 0.25)
+                      .put("jitter_px", 2)
+                      .put("deadzone_px", 4)
+                      .put("miss_rate", 0.10)
+                      .put("reaction_ms", 150)
+                      .put("session_cap_sec", 1200)
+                      .put("hz", 12)
+                      .put("humanize", JSONObject()
+                          .put("overshoot_chance", 0.12)
+                          .put("overshoot_px", 10)
+                          .put("pause_chance", 0.06)
+                          .put("pause_ms", 100))
+                  root.put("aim", aim)
+
+                  root.put("gear", JSONObject()
+                      .put("apply_batch_size", 4)
+                      .put("apply_delay_ms", 800)
+                      .put("selected", JSONObject()))
+
+                  root.put("pools", JSONObject()
+                      .put("weapons", JSONArray())
+                      .put("outfits", JSONArray())
+                      .put("emotes", JSONArray())
+                      .put("characters", JSONArray()))
+
+                  root.put("offsets", JSONObject()
+                      .put("libil2cpp_name", "libil2cpp.so")
+                      .put("entity_list_off", 0)
+                      .put("list_items_off", 16)
+                      .put("list_size_off", 24)
+                      .put("entity_stride", 8)
+                      .put("view_matrix_off", 0)
+                      .put("screen_w", 0)
+                      .put("screen_h", 0)
+                      .put("w2s_flip_y", true)
+                      .put("entity_struct_off", JSONObject()
+                          .put("world_pos", 0)
+                          .put("team", 0)
+                          .put("hp", 0)
+                          .put("alive", 0))
+                      .put("gear_apply", JSONObject()
+                          .put("weapon_off", 0)
+                          .put("outfit_off", 0)
+                          .put("emote_off", 0)
+                          .put("character_off", 0)))
+
+                  root.put("game", JSONObject().put("packages",
+                      JSONArray().put("com.dts.freefiremax").put("com.dts.freefireth")))
+                  return root
+              }
+
+              fun load(ctx: Context): JSONObject {
+                  val f = file(ctx)
+                  if (!f.exists()) { val d = default(); f.writeText(d.toString(2)); return d }
+                  return try { JSONObject(f.readText()) } catch (_: Throwable) { default() }
+              }
+
+              fun save(ctx: Context, cfg: JSONObject) {
+                  try { file(ctx).writeText(cfg.toString(2)) } catch (_: Throwable) {}
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/rizz/ffmod/Shell.kt << 'EOF'
+          package com.rizz.ffmod
+
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import rikka.shizuku.Shizuku
+          import rikka.shizuku.ShizukuRemoteProcess
+
+          object Shell {
+              @Volatile var useShizuku = false
+              private const val REQ = 1001
+
+              fun shizukuPing(): Boolean = try { Shizuku.pingBinder() } catch (_: Throwable) { false }
+              fun shizukuGranted(): Boolean = try {
+                  Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+              } catch (_: Throwable) { false }
+
+              fun init(ctx: Context, onLog: (String) -> Unit) {
+                  if (shizukuPing()) {
+                      if (shizukuGranted()) {
+                          useShizuku = true
+                          onLog("shizuku ready")
+                      } else {
+                          Shizuku.requestPermission(REQ)
+                          onLog("shizuku permission requested")
+                      }
+                  } else onLog("shizuku not running")
+              }
+
+              fun run(cmd: String): String = try {
+                  if (useShizuku && shizukuPing()) {
+                      val clazz = Class.forName("rikka.shizuku.Shizuku")
+                      val method = clazz.getDeclaredMethod("newProcess",
+                          Array<String>::class.java, Array<String>::class.java, String::class.java)
+                      method.isAccessible = true
+                      val p = method.invoke(null, arrayOf("sh", "-c", cmd), null, null) as ShizukuRemoteProcess
+                      val out = p.inputStream.bufferedReader().use { it.readText() }
+                      val err = p.errorStream.bufferedReader().use { it.readText() }
+                      p.waitFor()
+                      out + err
+                  } else {
+                      val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+                      val out = p.inputStream.bufferedReader().use { it.readText() }
+                      p.waitFor()
+                      out
+                  }
+              } catch (t: Throwable) {
+                  "shell error: ${t.message}"
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/rizz/ffmod/Reader.kt << 'EOF'
+          package com.rizz.ffmod
+
+          class Reader(pid: String) {
+              private val proc: Process = ProcessBuilder("su", "-c", "/data/local/tmp/reader $pid").start()
+              private val stdin = proc.outputStream.bufferedWriter()
+              private val stdout = proc.inputStream.bufferedReader()
+
+              @Synchronized
+              fun read(addr: Long, len: Int): ByteArray? {
+                  return try {
+                      stdin.write("R %x %d\n".format(addr, len)); stdin.flush()
+                      val line = stdout.readLine() ?: return null
+                      if (line == "ERR" || line.isEmpty()) null else hexToBytes(line)
+                  } catch (_: Throwable) { null }
+              }
+
+              @Synchronized
+              fun write(addr: Long, data: ByteArray): Boolean {
+                  return try {
+                      stdin.write("W %x %d %s\n".format(addr, data.size, bytesToHex(data))); stdin.flush()
+                      stdout.readLine() == "OK"
+                  } catch (_: Throwable) { false }
+              }
+
+              @Synchronized
+              fun swipe(x0: Int, y0: Int, x1: Int, y1: Int, dur: Int): Boolean {
+                  return try {
+                      stdin.write("I $x0 $y0 $x1 $y1 $dur\n"); stdin.flush()
+                      stdout.readLine() == "OK"
+                  } catch (_: Throwable) { false }
+              }
+
+              fun close() {
+                  try { stdin.close() } catch (_: Throwable) {}
+                  try { proc.destroy() } catch (_: Throwable) {}
+              }
+
+              private fun hexToBytes(s: String): ByteArray {
+                  val out = ByteArray(s.length / 2)
+                  for (i in out.indices) {
+                      out[i] = ((s[i * 2].digitToInt(16) shl 4) or s[i * 2 + 1].digitToInt(16)).toByte()
+                  }
+                  return out
+              }
+
+              private fun bytesToHex(b: ByteArray): String {
+                  val sb = StringBuilder(b.size * 2)
+                  for (x in b) sb.append("%02x".format(x.toInt() and 0xFF))
+                  return sb.toString()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/rizz/ffmod/MainActivity.kt << 'EOF'
+          package com.rizz.ffmod
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Typeface
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import androidx.core.content.ContextCompat
+          import org.json.JSONObject
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var editor: EditText
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(buildUi())
+                  refreshStatus()
+              }
+
+              private fun buildUi(): View {
+                  val root = ScrollView(this).apply { isFillViewport = true }
+                  val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val pad = dp(14)
+                  col.setPadding(pad, pad, pad, pad)
+
+                  status = TextView(this).apply {
+                      textSize = 11f
+                      typeface = Typeface.MONOSPACE
+                      setTextIsSelectable(true)
+                  }
+                  col.addView(status)
+
+                  col.addView(btn("grant overlay permission") { requestOverlay() })
+                  col.addView(btn("init shizuku") { Shell.init(this) { msg -> log(msg) } })
+                  col.addView(btn("start floating menu") { startFloat() })
+                  col.addView(btn("stop floating menu") { stopFloat() })
+                  col.addView(btn("reload config") { reloadCfg() })
+                  col.addView(btn("save config") { saveCfg() })
+
+                  editor = EditText(this).apply {
+                      minLines = 20
+                      gravity = Gravity.TOP or Gravity.START
+                      typeface = Typeface.MONOSPACE
+                      textSize = 10f
+                      inputType = InputType.TYPE_CLASS_TEXT or
+                          InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                          InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                  }
+                  col.addView(editor)
+
+                  reloadCfg()
+                  root.addView(col)
+                  return root
+              }
+
+              private fun btn(label: String, onClick: () -> Unit): Button =
+                  Button(this).apply { text = label; setOnClickListener { onClick() } }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun log(msg: String) { status.append("\n$msg") }
+
+              private fun refreshStatus() {
+                  log("overlay: ${if (Settings.canDrawOverlays(this)) "GRANTED" else "MISSING"}")
+                  log("shizuku: ${if (Shell.shizukuPing()) "RUNNING" else "DOWN"}")
+                  val r = Shell.run("su -c id").trim()
+                  log("root: ${r.take(80)}")
+              }
+
+              private fun requestOverlay() {
+                  startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+              }
+
+              private fun startFloat() {
+                  if (!Settings.canDrawOverlays(this)) { log("overlay perm missing"); return }
+                  val i = Intent(this, FloatingService::class.java)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      ContextCompat.startForegroundService(this, i)
+                  } else startService(i)
+                  log("float started")
+              }
+
+              private fun stopFloat() {
+                  stopService(Intent(this, FloatingService::class.java))
+                  log("float stopped")
+              }
+
+              private fun reloadCfg() {
+                  editor.setText(Config.load(this).toString(2))
+                  log("cfg loaded (${editor.text.length} chars)")
+              }
+
+              private fun saveCfg() {
+                  try {
+                      Config.save(this, JSONObject(editor.text.toString()))
+                      log("cfg saved")
+                  } catch (t: Throwable) { log("save err: ${t.message}") }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/rizz/ffmod/FloatingService.kt << 'EOF'
+          package com.rizz.ffmod
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.AdapterView
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.SeekBar
+          import android.widget.Spinner
+          import android.widget.Switch
+          import android.widget.TextView
+          import org.json.JSONObject
+          import java.io.File
+          import java.util.concurrent.Executors
+          import kotlin.math.atan2
+          import kotlin.math.cos
+          import kotlin.math.hypot
+          import kotlin.math.min
+          import kotlin.math.sin
+          import kotlin.random.Random
+
+          class FloatingService : Service() {
+              private lateinit var wm: WindowManager
+              private lateinit var root: LinearLayout
+              private lateinit var lp: WindowManager.LayoutParams
+              private lateinit var status: TextView
+              private lateinit var contentBox: LinearLayout
+              private lateinit var cfg: JSONObject
+              private var reader: Reader? = null
+              private var pid: String? = null
+              private var libBase: Long = 0
+              @Volatile private var aimRunning = false
+              private var aimThread: Thread? = null
+              private val main = Handler(Looper.getMainLooper())
+              private val io = Executors.newSingleThreadExecutor()
+              private var currentTab = "aim"
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  startForeground(1, buildNotif())
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  cfg = Config.load(this)
+                  buildOverlay()
+                  launchReaderAsync()
+              }
+
+              private fun buildNotif(): Notification {
+                  val chId = "ffmod"
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val ch = NotificationChannel(chId, "FF Mod", NotificationManager.IMPORTANCE_LOW)
+                      (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(ch)
+                  }
+                  return Notification.Builder(this, chId)
+                      .setContentTitle("Rizz FF")
+                      .setContentText("floating active")
+                      .setSmallIcon(android.R.drawable.ic_menu_info_details)
+                      .build()
+              }
+
+              private fun buildOverlay() {
+                  root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(0xCC101014.toInt())
+                      setPadding(dp(10), dp(10), dp(10), dp(10))
+                  }
+
+                  val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  header.addView(TextView(this).apply {
+                      text = "◈ RIZZ FF"
+                      textSize = 14f
+                      setTextColor(0xFFFFFFFF.toInt())
+                      typeface = Typeface.MONOSPACE
+                  }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  header.addView(Button(this).apply {
+                      text = "—"
+                      setOnClickListener { toggleCollapse() }
+                  })
+                  root.addView(header)
+                  makeDraggable(header)
+
+                  status = TextView(this).apply {
+                      text = "init…"
+                      textSize = 10f
+                      setTextColor(0xFF7CF7FF.toInt())
+                      typeface = Typeface.MONOSPACE
+                      maxLines = 3
+                  }
+                  root.addView(status)
+
+                  val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  tabs.addView(tabBtn("AIM")  { currentTab = "aim";  refreshContent() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  tabs.addView(tabBtn("GEAR") { currentTab = "gear"; refreshContent() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  tabs.addView(tabBtn("INFO") { currentTab = "info"; refreshContent() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  root.addView(tabs)
+
+                  contentBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(contentBox)
+
+                  lp = WindowManager.LayoutParams(
+                      dp(280),
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                      else WindowManager.LayoutParams.TYPE_PHONE,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = 80
+                  lp.y = 200
+
+                  wm.addView(root, lp)
+                  refreshContent()
+              }
+
+              private fun tabBtn(label: String, onClick: () -> Unit): Button =
+                  Button(this).apply {
+                      text = label
+                      textSize = 11f
+                      setTextColor(0xFFFFFFFF.toInt())
+                      setBackgroundColor(0x5533AACC)
+                      setPadding(dp(6), dp(4), dp(6), dp(4))
+                      setOnClickListener { onClick() }
+                  }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun makeDraggable(v: View) {
+                  var dx = 0; var dy = 0
+                  v.setOnTouchListener { _, ev ->
+                      when (ev.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              dx = ev.rawX.toInt() - lp.x
+                              dy = ev.rawY.toInt() - lp.y
+                              false
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              lp.x = ev.rawX.toInt() - dx
+                              lp.y = ev.rawY.toInt() - dy
+                              wm.updateViewLayout(root, lp)
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+              }
+
+              private fun toggleCollapse() {
+                  contentBox.visibility = if (contentBox.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+              }
+
+              private fun refreshContent() {
+                  contentBox.removeAllViews()
+                  when (currentTab) {
+                      "aim"  -> buildAimTab()
+                      "gear" -> buildGearTab()
+                      "info" -> buildInfoTab()
+                  }
+              }
+
+              private fun buildAimTab() {
+                  val aim = cfg.optJSONObject("aim") ?: JSONObject()
+                  contentBox.addView(Switch(this).apply {
+                      text = "aimlock"
+                      textSize = 11f
+                      setTextColor(0xFFFFFFFF.toInt())
+                      isChecked = aim.optBoolean("enabled", false)
+                      setOnCheckedChangeListener { _, v ->
+                          aim.put("enabled", v)
+                          cfg.put("aim", aim)
+                          if (v) startAim() else stopAim()
+                          Config.save(this@FloatingService, cfg)
+                      }
+                  })
+                  contentBox.addView(slider("fov", aim.optInt("fov_px", 140), 40, 400) { v -> aim.put("fov_px", v) })
+                  contentBox.addView(slider("smoothing %", (aim.optDouble("smoothing", 0.25) * 100).toInt(), 5, 80) { v -> aim.put("smoothing", v / 100.0) })
+                  contentBox.addView(slider("miss %", (aim.optDouble("miss_rate", 0.10) * 100).toInt(), 0, 40) { v -> aim.put("miss_rate", v / 100.0) })
+                  contentBox.addView(slider("jitter px", aim.optInt("jitter_px", 2), 0, 20) { v -> aim.put("jitter_px", v) })
+                  contentBox.addView(slider("hz", aim.optInt("hz", 12), 4, 20) { v -> aim.put("hz", v) })
+                  contentBox.addView(slider("session cap s", aim.optInt("session_cap_sec", 1200), 60, 3600) { v -> aim.put("session_cap_sec", v) })
+                  contentBox.addView(btn("save aim") { cfg.put("aim", aim); Config.save(this, cfg); log("aim saved") })
+              }
+
+              private fun slider(label: String, init: Int, min: Int, max: Int, onChange: (Int) -> Unit): View {
+                  val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val lbl = TextView(this).apply {
+                      text = "$label: $init"
+                      textSize = 10f
+                      setTextColor(0xFFFFFFFF.toInt())
+                      typeface = Typeface.MONOSPACE
+                  }
+                  val sb = SeekBar(this).apply {
+                      this.max = max - min
+                      progress = (init - min).coerceIn(0, max - min)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                              val v = p + min
+                              lbl.text = "$label: $v"
+                              onChange(v)
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar?) {}
+                          override fun onStopTrackingTouch(s: SeekBar?) { Config.save(this@FloatingService, cfg) }
+                      })
+                  }
+                  wrap.addView(lbl); wrap.addView(sb); return wrap
+              }
+
+              private fun buildGearTab() {
+                  val gear = cfg.optJSONObject("gear") ?: JSONObject()
+                  val selected = gear.optJSONObject("selected") ?: JSONObject().also { gear.put("selected", it) }
+                  val pools = cfg.optJSONObject("pools") ?: JSONObject()
+
+                  for (kind in listOf("weapon", "outfit", "emote", "character")) {
+                      val poolKey = kind + "s"
+                      val poolArr = pools.optJSONArray(poolKey) ?: org.json.JSONArray()
+                      val items = mutableListOf("(none)")
+                      for (i in 0 until poolArr.length()) items.add(poolArr.optString(i, ""))
+                      val cur = selected.optString(kind, "")
+                      val idx = items.indexOf(cur).coerceAtLeast(0)
+
+                      contentBox.addView(TextView(this).apply {
+                          text = kind
+                          textSize = 11f
+                          setTextColor(0xFFFFFFFF.toInt())
+                          typeface = Typeface.MONOSPACE
+                      })
+
+                      contentBox.addView(Spinner(this).apply {
+                          adapter = ArrayAdapter(this@FloatingService, android.R.layout.simple_spinner_dropdown_item, items)
+                          setSelection(idx)
+                          onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                              override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                                  val picked = if (pos == 0) "" else items[pos]
+                                  if (picked.isEmpty()) selected.remove(kind) else selected.put(kind, picked)
+                                  gear.put("selected", selected)
+                                  cfg.put("gear", gear)
+                              }
+                              override fun onNothingSelected(parent: AdapterView<*>?) {}
+                          }
+                      })
+                  }
+                  contentBox.addView(btn("apply selected gear") { applyGear() })
+                  contentBox.addView(btn("save gear") { Config.save(this, cfg); log("gear saved") })
+              }
+
+              private fun buildInfoTab() {
+                  contentBox.addView(TextView(this).apply {
+                      text = "pid: ${pid ?: "?"}\nlib base: ${if (libBase == 0L) "?" else "0x%x".format(libBase)}"
+                      textSize = 10f
+                      setTextColor(0xFFFFFFFF.toInt())
+                      typeface = Typeface.MONOSPACE
+                  })
+                  contentBox.addView(btn("refresh pid + reader") { launchReaderAsync() })
+                  contentBox.addView(btn("reload config from disk") {
+                      cfg = Config.load(this@FloatingService)
+                      log("cfg reloaded")
+                      refreshContent()
+                  })
+              }
+
+              private fun log(msg: String) {
+                  main.post { status.text = msg }
+              }
+
+              private fun launchReaderAsync() {
+                  io.execute {
+                      try {
+                          val pkgs = cfg.optJSONObject("game")?.optJSONArray("packages")
+                              ?: org.json.JSONArray().put("com.dts.freefiremax").put("com.dts.freefireth")
+                          var found: String? = null
+                          for (i in 0 until pkgs.length()) {
+                              val p = pkgs.optString(i)
+                              if (Shell.run("pidof $p").trim().isNotEmpty()) { found = p; break }
+                          }
+                          if (found == null) { log("game not running"); return@execute }
+                          val pids = Shell.run("pidof $found").trim().split(" ").filter { it.isNotBlank() }
+                          if (pids.isEmpty()) { log("pid empty"); return@execute }
+                          val pidStr = pids.first()
+                          pid = pidStr
+                          val libName = cfg.optJSONObject("offsets")?.optString("libil2cpp_name", "libil2cpp.so") ?: "libil2cpp.so"
+                          val maps = Shell.run("cat /proc/$pidStr/maps")
+                          val line = maps.lines().firstOrNull { it.contains(libName) }
+                          if (line == null) { log("lib $libName not in maps"); return@execute }
+                          libBase = line.substringBefore("-").toLong(16)
+                          log("pid=$pidStr base=0x%x".format(libBase))
+                          launchNativeReader(pidStr)
+                      } catch (t: Throwable) {
+                          log("launch err: ${t.message}")
+                      }
+                  }
+              }
+
+              private fun launchNativeReader(pidStr: String) {
+                  try {
+                      val f = File(filesDir, "reader")
+                      if (!f.exists()) {
+                          assets.open("reader").use { inp -> f.outputStream().use { out -> inp.copyTo(out) } }
+                      }
+                      Shell.run("cp '${f.absolutePath}' /data/local/tmp/reader && chmod 755 /data/local/tmp/reader")
+                      reader?.close()
+                      reader = Reader(pidStr)
+                      log("reader up")
+                  } catch (t: Throwable) {
+                      log("reader err: ${t.message}")
+                  }
+              }
+
+              private fun startAim() {
+                  if (aimRunning) return
+                  aimRunning = true
+                  aimThread = Thread { aimLoop() }.also { it.start() }
+              }
+
+              private fun stopAim() {
+                  aimRunning = false
+                  aimThread?.interrupt()
+                  aimThread = null
+              }
+
+              private fun aimLoop() {
+                  val startTime = System.currentTimeMillis()
+                  var targetId = -1L
+                  while (aimRunning && !Thread.currentThread().isInterrupted) {
+                      try {
+                          val aim = cfg.optJSONObject("aim") ?: break
+                          if (!aim.optBoolean("enabled", false)) break
+                          val capSec = aim.optInt("session_cap_sec", 1200)
+                          if ((System.currentTimeMillis() - startTime) / 1000 > capSec) {
+                              log("session cap reached")
+                              aim.put("enabled", false)
+                              main.post { refreshContent() }
+                              break
+                          }
+                          val r = reader ?: run { Thread.sleep(500); continue }
+                          val base = libBase
+                          if (base == 0L || pid == null) { Thread.sleep(500); continue }
+
+                          val off = cfg.optJSONObject("offsets") ?: break
+                          val listOff = off.optLong("entity_list_off", 0)
+                          val itemsOff = off.optLong("list_items_off", 16)
+                          val sizeOff = off.optLong("list_size_off", 24)
+                          val stride = off.optInt("entity_stride", 8)
+                          val viewOff = off.optLong("view_matrix_off", 0)
+                          val structOff = off.optJSONObject("entity_struct_off") ?: break
+                          val posOff = structOff.optLong("world_pos", 0)
+                          val aliveOff = structOff.optLong("alive", 0)
+                          val screenW = off.optInt("screen_w", resources.displayMetrics.widthPixels)
+                          val screenH = off.optInt("screen_h", resources.displayMetrics.heightPixels)
+
+                          if (listOff == 0L || viewOff == 0L) { Thread.sleep(500); continue }
+
+                          val view = floatsFrom(r.read(base + viewOff, 64) ?: run { Thread.sleep(200); continue })
+                          val listPtr = bytesToLong(r.read(base + listOff, 8) ?: continue)
+                          if (listPtr == 0L) { Thread.sleep(200); continue }
+                          val arrayPtr = bytesToLong(r.read(listPtr + itemsOff, 8) ?: continue)
+                          val count = bytesToInt(r.read(listPtr + sizeOff, 4) ?: continue).coerceIn(1, 64)
+
+                          val cx = screenW / 2f
+                          val cy = screenH / 2f
+                          val fov = aim.optInt("fov_px", 140)
+                          var bestScore = 1e9
+                          var bestTgt: Triple<Float, Float, Long>? = null
+
+                          for (i in 0 until count) {
+                              val entPtr = bytesToLong(r.read(arrayPtr + i * stride.toLong(), 8) ?: continue)
+                              if (entPtr == 0L) continue
+                              val alive = bytesToInt(r.read(entPtr + aliveOff, 4) ?: continue)
+                              if (alive != 1) continue
+                              val pos = floatsFrom(r.read(entPtr + posOff, 12) ?: continue)
+                              if (pos.size < 3) continue
+                              val sp = w2s(floatArrayOf(pos[0], pos[1], pos[2]), view, screenW.toFloat(), screenH.toFloat(),
+                                  off.optBoolean("w2s_flip_y", true)) ?: continue
+                              val d = hypot(sp.first - cx, sp.second - cy)
+                              if (d < fov && d < bestScore) { bestScore = d; bestTgt = Triple(sp.first, sp.second, i.toLong()) }
+                          }
+
+                          val hz = aim.optInt("hz", 12)
+                          val period = 1000L / hz
+                          val tgt = bestTgt ?: run { Thread.sleep(period); continue }
+
+                          val missRate = aim.optDouble("miss_rate", 0.10)
+                          if (Random.nextDouble() < missRate) { Thread.sleep(period); continue }
+
+                          val dx = tgt.first - cx
+                          val dy = tgt.second - cy
+                          val dist = hypot(dx, dy)
+                          if (dist < aim.optInt("deadzone_px", 4)) { Thread.sleep(period); continue }
+
+                          if (targetId != tgt.third) {
+                              targetId = tgt.third
+                              Thread.sleep(aim.optInt("reaction_ms", 150).toLong())
+                          }
+
+                          val smoothing = aim.optDouble("smoothing", 0.25).toFloat()
+                          val step = min(dist, dist * smoothing + 1f)
+                          val ang = atan2(dy, dx)
+                          var nx = cx + cos(ang) * step
+                          var ny = cy + sin(ang) * step
+
+                          val jit = aim.optInt("jitter_px", 2)
+                          if (jit > 0) {
+                              nx += Random.nextInt(-jit, jit + 1).toFloat()
+                              ny += Random.nextInt(-jit, jit + 1).toFloat()
+                          }
+
+                          val hum = aim.optJSONObject("humanize")
+                          val ovChance = hum?.optDouble("overshoot_chance", 0.12) ?: 0.12
+                          val ovPx = hum?.optInt("overshoot_px", 10) ?: 10
+                          if (Random.nextDouble() < ovChance) {
+                              val over = Random.nextFloat() * ovPx
+                              nx += cos(ang) * over
+                              ny += sin(ang) * over
+                          }
+                          val pChance = hum?.optDouble("pause_chance", 0.06) ?: 0.06
+                          val pMs = hum?.optInt("pause_ms", 100) ?: 100
+                          if (Random.nextDouble() < pChance) Thread.sleep(pMs.toLong())
+
+                          r.swipe(cx.toInt(), cy.toInt(), nx.toInt(), ny.toInt(), Random.nextInt(40, 90))
+                          Thread.sleep(period)
+                      } catch (t: Throwable) {
+                          if (t is InterruptedException) break
+                          log("aim err: ${t.message?.take(80)}")
+                          Thread.sleep(500)
+                      }
+                  }
+              }
+
+              private fun applyGear() {
+                  io.execute {
+                      try {
+                          val r = reader ?: run { log("reader not ready"); return@execute }
+                          val base = libBase
+                          if (base == 0L) { log("no lib base"); return@execute }
+                          val gear = cfg.optJSONObject("gear") ?: return@execute
+                          val selected = gear.optJSONObject("selected") ?: return@execute
+                          val offs = cfg.optJSONObject("offsets")?.optJSONObject("gear_apply") ?: return@execute
+                          val batch = gear.optInt("apply_batch_size", 4)
+                          val delayMs = gear.optInt("apply_delay_ms", 800)
+
+                          val ops = mutableListOf<Pair<Long, Int>>()
+                          for ((kind, offKey) in listOf(
+                              "weapon" to "weapon_off",
+                              "outfit" to "outfit_off",
+                              "emote" to "emote_off",
+                              "character" to "character_off"
+                          )) {
+                              val sel = selected.optString(kind, "").toIntOrNull() ?: continue
+                              val off = offs.optLong(offKey, 0)
+                              if (off == 0L) continue
+                              ops.add(base + off to sel)
+                          }
+                          if (ops.isEmpty()) { log("no gear offset/value"); return@execute }
+
+                          val chunks = ops.chunked(batch)
+                          chunks.forEachIndexed { idx, chunk ->
+                              for ((addr, value) in chunk) {
+                                  val ok = r.write(addr, intToBytes(value))
+                                  log("gear 0x%x <- %d : %s".format(addr, value, if (ok) "ok" else "FAIL"))
+                              }
+                              if (idx < chunks.lastIndex) Thread.sleep(delayMs.toLong())
+                          }
+                          log("gear applied (${ops.size} writes)")
+                      } catch (t: Throwable) {
+                          log("gear err: ${t.message}")
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  aimRunning = false
+                  try { wm.removeView(root) } catch (_: Throwable) {}
+                  reader?.close(); reader = null
+                  super.onDestroy()
+              }
+
+              private fun bytesToLong(b: ByteArray): Long {
+                  var v = 0L
+                  for (i in 0 until min(8, b.size)) v = v or ((b[i].toLong() and 0xFF) shl (8 * i))
+                  return v
+              }
+              private fun bytesToInt(b: ByteArray): Int {
+                  var v = 0
+                  for (i in 0 until min(4, b.size)) v = v or ((b[i].toInt() and 0xFF) shl (8 * i))
+                  return v
+              }
+              private fun intToBytes(v: Int): ByteArray = byteArrayOf(
+                  (v and 0xFF).toByte(),
+                  ((v shr 8) and 0xFF).toByte(),
+                  ((v shr 16) and 0xFF).toByte(),
+                  ((v shr 24) and 0xFF).toByte()
+              )
+              private fun floatsFrom(b: ByteArray): FloatArray {
+                  val n = b.size / 4
+                  val out = FloatArray(n)
+                  for (i in 0 until n) {
+                      val v = (b[i*4].toInt() and 0xFF) or
+                          ((b[i*4+1].toInt() and 0xFF) shl 8) or
+                          ((b[i*4+2].toInt() and 0xFF) shl 16) or
+                          ((b[i*4+3].toInt() and 0xFF) shl 24)
+                      out[i] = Float.fromBits(v)
+                  }
+                  return out
+              }
+              private fun w2s(pos: FloatArray, m: FloatArray, w: Float, h: Float, flipY: Boolean): Pair<Float, Float>? {
+                  if (m.size < 16) return null
+                  val x = pos[0]; val y = pos[1]; val z = pos[2]
+                  val clipW = m[3] * x + m[7] * y + m[11] * z + m[15]
+                  if (clipW < 0.01f) return null
+                  val clipX = m[0] * x + m[4] * y + m[8]  * z + m[12]
+                  val clipY = m[1] * x + m[5] * y + m[9]  * z + m[13]
+                  val ndcX = clipX / clipW
+                  val ndcY = clipY / clipW
+                  val sx = (ndcX + 1f) * 0.5f * w
+                  val sy = if (flipY) (1f - ndcY) * 0.5f * h else (ndcY + 1f) * 0.5f * h
+                  return sx to sy
+              }
+          }
+          EOF
+
+      - name: assemble
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmod-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
